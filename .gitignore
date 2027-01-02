@@ -7,6 +7,5 @@ __pycache__/
 .env
 .env.*
 
-# Private assessment artifacts
+# Local assessment artifacts
 evidence-corporatetools/
-findings-corporatetools.com.md
