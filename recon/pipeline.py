@@ -54,9 +54,10 @@ class ReconPipeline:
 
         When a :class:`ReconStore` is configured (on the pipeline or passed to
         this call), run-level statistics/errors are always persisted, and
-        detailed records are stored for assets that resolved to an IP address
-        and have an observed HTTP/HTTPS service.  JSON output remains optional
-        and is never written unless requested.
+        detailed records are stored for every asset whose DNS resolved to at
+        least one IP address (including DNS-only hosts without an HTTP/HTTPS
+        service).  Unresolved hosts contribute only to run aggregates.  JSON
+        output remains optional and is never written unless requested.
         """
 
         normalized_domain = normalize_domain(domain)

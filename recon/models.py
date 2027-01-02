@@ -291,17 +291,15 @@ class Asset:
 
     @property
     def is_reportable(self) -> bool:
-        """True when this asset resolved to an IP and has an HTTP/HTTPS service.
+        """True when this asset's DNS resolved to at least one IP.
 
-        Only reportable assets are stored as detailed persistence records;
-        excluded assets contribute only to run-level aggregate statistics.
+        Reportable assets are stored as detailed persistence records,
+        whether or not they have an observed HTTP/HTTPS service.  Assets whose
+        DNS does not resolve are excluded and contribute only to run-level
+        aggregate statistics.
         """
 
-        return bool(
-            self.resolved
-            and self.ips
-            and any(service.scheme in ("http", "https") for service in self.services)
-        )
+        return bool(self.resolved and self.ips)
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -84,14 +84,13 @@ class AssetReportabilityTests(unittest.TestCase):
         params.update(overrides)
         return Asset(**params)
 
-    def test_reportable_requires_ip_and_http_service(self) -> None:
+    def test_reportable_requires_resolved_dns_only(self) -> None:
+        # Resolved + HTTP/HTTPS service -> stored.
         self.assertTrue(self._asset().is_reportable)
-        self.assertFalse(
-            self._asset(dns=DNSRecord(host="api.example.com")).is_reportable
-        )
-        self.assertFalse(self._asset(dns=None).is_reportable)
-        self.assertFalse(self._asset(services=[]).is_reportable)
-        self.assertFalse(
+        # Resolved + no HTTP/HTTPS service (DNS-only) -> stored.
+        self.assertTrue(self._asset(services=[]).is_reportable)
+        # Resolved + non-HTTP service only (e.g. ftp) -> stored.
+        self.assertTrue(
             self._asset(
                 services=[
                     HTTPService(
@@ -103,17 +102,29 @@ class AssetReportabilityTests(unittest.TestCase):
                 ]
             ).is_reportable
         )
-        self.assertTrue(
+        # Unresolved DNS -> never stored, even when a service was observed.
+        self.assertFalse(
+            self._asset(dns=DNSRecord(host="api.example.com")).is_reportable
+        )
+        self.assertFalse(
             self._asset(
-                dns=DNSRecord(host="api.example.com", aaaa=["2001:db8::1"]),
+                dns=DNSRecord(host="api.example.com"),
                 services=[
                     HTTPService(
                         host="api.example.com",
-                        url="http://api.example.com",
-                        scheme="http",
-                        port=80,
+                        url="https://api.example.com",
+                        scheme="https",
+                        port=443,
                     )
                 ],
+            ).is_reportable
+        )
+        self.assertFalse(self._asset(dns=None).is_reportable)
+        # IPv6-only resolution still counts as resolved.
+        self.assertTrue(
+            self._asset(
+                dns=DNSRecord(host="api.example.com", aaaa=["2001:db8::1"]),
+                services=[],
             ).is_reportable
         )
 

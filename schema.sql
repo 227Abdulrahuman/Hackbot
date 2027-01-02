@@ -88,9 +88,9 @@ CREATE INDEX IF NOT EXISTS idx_vulnerabilities_request  ON vulnerabilities(http_
 -- ===========================================================================
 
 -- One row per recon discovery run for a target domain. Aggregate statistics
--- mirror Inventory.summary() for the WHOLE run, including assets excluded from
--- detailed storage, so excluded assets remain represented only by these
--- aggregates (and recon_run_errors).
+-- mirror Inventory.summary() for the WHOLE run, including hosts excluded from
+-- detailed storage (unresolved hosts), so excluded hosts remain represented
+-- only by these aggregates (and recon_run_errors).
 CREATE TABLE IF NOT EXISTS recon_runs (
     id              INTEGER PRIMARY KEY,
     domain          TEXT NOT NULL,
@@ -117,9 +117,10 @@ CREATE TABLE IF NOT EXISTS recon_run_errors (
     PRIMARY KEY (run_id, stage)
 );
 
--- Detailed asset records are stored ONLY for assets that resolved to at least
--- one IP address and have at least one observed HTTP/HTTPS service. Other
--- hostnames from a run are deliberately not persisted individually.
+-- Detailed asset records are stored for every asset whose DNS resolved to at
+-- least one IP address, including DNS-only hosts with no HTTP/HTTPS service.
+-- Hostnames whose DNS does not resolve are deliberately not persisted
+-- individually (they exist only in run aggregates).
 CREATE TABLE IF NOT EXISTS recon_assets (
     id                INTEGER PRIMARY KEY,
     run_id            INTEGER NOT NULL REFERENCES recon_runs(id) ON DELETE CASCADE,
@@ -169,15 +170,16 @@ CREATE INDEX IF NOT EXISTS idx_recon_http_services_asset  ON recon_http_services
 CREATE INDEX IF NOT EXISTS idx_recon_http_services_scheme ON recon_http_services(scheme);
 
 -- ---------------------------------------------------------------------------
--- Frontend-ready views. These expose ONLY assets that resolved to at least one
--- IP address and have at least one observed HTTP/HTTPS service. The future
--- frontend should query these views rather than the base tables so incomplete
--- assets are never displayed. (Persistence also enforces the same conditions
--- when writing detailed records; excluded assets exist only in run aggregates.)
+-- Frontend-ready views. These expose EVERY stored asset, i.e. every asset
+-- whose DNS resolved to at least one IP address — both hosts with HTTP/HTTPS
+-- services and DNS-only hosts. Hosts whose DNS does not resolve are never
+-- stored in detail. Views are dropped and recreated on schema apply so
+-- existing databases pick up definition changes without losing data.
 -- ---------------------------------------------------------------------------
 
 -- One row per displayable asset with aggregated IPs and service counts.
-CREATE VIEW IF NOT EXISTS v_recon_frontend_assets AS
+DROP VIEW IF EXISTS v_recon_frontend_assets;
+CREATE VIEW v_recon_frontend_assets AS
 SELECT
     r.id            AS run_id,
     r.domain        AS domain,
@@ -203,16 +205,14 @@ SELECT
         WHERE s.asset_id = a.id)                        AS services
 FROM recon_assets AS a
 JOIN recon_runs AS r ON r.id = a.run_id
-WHERE EXISTS (
-      SELECT 1 FROM recon_asset_ips AS i WHERE i.asset_id = a.id
-  )
+WHERE a.resolved = 1
   AND EXISTS (
-      SELECT 1 FROM recon_http_services AS s
-      WHERE s.asset_id = a.id AND s.scheme IN ('http', 'https')
+      SELECT 1 FROM recon_asset_ips AS i WHERE i.asset_id = a.id
   );
 
 -- Observed HTTP/HTTPS services for displayable assets.
-CREATE VIEW IF NOT EXISTS v_recon_frontend_services AS
+DROP VIEW IF EXISTS v_recon_frontend_services;
+CREATE VIEW v_recon_frontend_services AS
 SELECT
     r.id           AS run_id,
     r.domain       AS domain,
@@ -240,8 +240,9 @@ WHERE EXISTS (
   )
   AND s.scheme IN ('http', 'https');
 
--- Resolved IP addresses for displayable assets.
-CREATE VIEW IF NOT EXISTS v_recon_frontend_ips AS
+-- Resolved IP addresses for displayable assets (includes DNS-only hosts).
+DROP VIEW IF EXISTS v_recon_frontend_ips;
+CREATE VIEW v_recon_frontend_ips AS
 SELECT
     r.id      AS run_id,
     r.domain  AS domain,
@@ -252,7 +253,4 @@ SELECT
 FROM recon_assets AS a
 JOIN recon_runs AS r ON r.id = a.run_id
 JOIN recon_asset_ips AS i ON i.asset_id = a.id
-WHERE EXISTS (
-      SELECT 1 FROM recon_http_services AS s
-      WHERE s.asset_id = a.id AND s.scheme IN ('http', 'https')
-  );
+WHERE a.resolved = 1;

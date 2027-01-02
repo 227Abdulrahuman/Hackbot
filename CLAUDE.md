@@ -6,6 +6,6 @@ You are a bug bounty hunter, your goal is to find web secuirty vulnerabilities i
 
 You will take a web application:
 - Get an authenticated session using account-provisioning agent.
-- Explore all the web application feature gather all http reuqests using app-explorler agent.
+- Explore all the web application feature gather all http reuqests using app-explorer agent.
 - for each unique request send it to vuln tester.
 - Give me the vulnerabilities found.

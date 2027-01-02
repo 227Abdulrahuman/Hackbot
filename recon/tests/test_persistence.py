@@ -17,31 +17,33 @@ from recon.providers import DiscoveryProvider
 
 GENERATED_AT = "2026-01-02T03:04:05Z"
 
+# Detailed records are stored for every host whose DNS resolved to >=1 IP.
 STORED_HOSTS = {
     "api.example.com",
     "cdn.example.com",
+    "ftp.example.com",
     "web.example.com",
+    "www.example.com",
 }
+# Unresolved hosts are never stored in detail (aggregate stats only).
 EXCLUDED_HOSTS = {
     "dead.example.com",
-    "ftp.example.com",
     "ghost.example.com",
-    "www.example.com",
 }
 
 
 def sample_inventory() -> Inventory:
     """Inventory with both reportable and excluded assets.
 
-    Reportable (stored in detail: resolved IP + HTTP/HTTPS service):
+    Reportable (stored in detail: DNS resolved to >=1 IP):
       api.example.com  A+AAAA, http+https services
       cdn.example.com  A, https service
+      ftp.example.com  A, only non-HTTP (ftp) service -> stored, no service row
       web.example.com  A, https service
+      www.example.com  A, no services (DNS-only) -> stored with no services
     Excluded (aggregate stats only):
       dead.example.com  unresolved, no services
-      ftp.example.com   resolved, only non-HTTP service
       ghost.example.com unresolved, https service
-      www.example.com   resolved, no services
     """
 
     return Inventory(
@@ -164,12 +166,27 @@ def sample_inventory() -> Inventory:
 
 
 def expected_stored_inventory(full: Inventory) -> Inventory:
+    # Only HTTP/HTTPS services are persisted (schema constraint).
+    assets = [
+        Asset(
+            host=asset.host,
+            sources=list(asset.sources),
+            dns=asset.dns,
+            services=[
+                service
+                for service in asset.services
+                if service.scheme in ("http", "https")
+            ],
+        )
+        for asset in full.assets
+        if asset.host in STORED_HOSTS
+    ]
     return Inventory(
         domain=full.domain,
         generated_at=full.generated_at,
         providers=list(full.providers),
         errors=dict(full.errors),
-        assets=[asset for asset in full.assets if asset.host in STORED_HOSTS],
+        assets=assets,
     )
 
 
@@ -254,6 +271,68 @@ class SchemaMigrationTests(unittest.TestCase):
             )
             conn.close()
 
+    def test_initialize_upgrades_old_views_without_losing_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "upgrade.db"
+            store = ReconStore(db_path)
+            run_id = store.save_inventory(sample_inventory())
+
+            # Simulate a database created under the old rule where the
+            # frontend view hid assets without HTTP/HTTPS services.
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                DROP VIEW v_recon_frontend_assets;
+                CREATE VIEW v_recon_frontend_assets AS
+                SELECT r.id AS run_id, r.domain AS domain,
+                       r.generated_at AS generated_at, a.id AS asset_id,
+                       a.host AS host, a.sources AS sources
+                FROM recon_assets AS a
+                JOIN recon_runs AS r ON r.id = a.run_id
+                WHERE EXISTS (
+                    SELECT 1 FROM recon_http_services AS s
+                    WHERE s.asset_id = a.id
+                );
+                """
+            )
+            conn.commit()
+            old_hosts = {
+                row[0]
+                for row in conn.execute("SELECT host FROM v_recon_frontend_assets")
+            }
+            counts_before = {
+                table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in [
+                    "recon_runs",
+                    "recon_assets",
+                    "recon_asset_ips",
+                    "recon_http_services",
+                ]
+            }
+            conn.close()
+            self.assertNotIn("www.example.com", old_hosts)
+
+            store.initialize()
+
+            conn = sqlite3.connect(db_path)
+            new_hosts = {
+                row[0]
+                for row in conn.execute("SELECT host FROM v_recon_frontend_assets")
+            }
+            counts_after = {
+                table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in [
+                    "recon_runs",
+                    "recon_assets",
+                    "recon_asset_ips",
+                    "recon_http_services",
+                ]
+            }
+            conn.close()
+            self.assertEqual(new_hosts, STORED_HOSTS)
+            self.assertEqual(counts_after, counts_before)
+            self.assertEqual(store.get_run(run_id)["subdomains"], 7)
+
     def test_default_db_path_respects_env(self) -> None:
         with mock.patch.dict(os.environ, {"HACKBOT_DB": "/tmp/custom-hackbot.db"}):
             self.assertEqual(default_db_path(), Path("/tmp/custom-hackbot.db"))
@@ -271,7 +350,7 @@ class PersistenceRoundTripTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_only_assets_with_ip_and_http_service_stored_in_detail(self) -> None:
+    def test_resolved_assets_stored_in_detail_including_dns_only(self) -> None:
         inventory = sample_inventory()
         run_id = self.store.save_inventory(inventory)
 
@@ -308,20 +387,43 @@ class PersistenceRoundTripTests(unittest.TestCase):
             inventory.errors,
         )
 
-        # Detailed records exist ONLY for assets with IP + HTTP/HTTPS service.
+        # Detailed records exist for EVERY resolved host (DNS-only included).
         stored_hosts = {
             row["host"]
             for row in conn.execute("SELECT host FROM recon_assets")
         }
         self.assertEqual(stored_hosts, STORED_HOSTS)
         self.assertEqual(
-            conn.execute("SELECT COUNT(*) FROM recon_assets").fetchone()[0], 3
+            conn.execute("SELECT COUNT(*) FROM recon_assets").fetchone()[0], 5
         )
         self.assertEqual(
-            conn.execute("SELECT COUNT(*) FROM recon_asset_ips").fetchone()[0], 5
+            conn.execute("SELECT COUNT(*) FROM recon_asset_ips").fetchone()[0], 7
         )
+        # Only HTTP/HTTPS services are persisted (ftp service is dropped).
         self.assertEqual(
             conn.execute("SELECT COUNT(*) FROM recon_http_services").fetchone()[0], 4
+        )
+        ftp = conn.execute(
+            "SELECT id, resolved FROM recon_assets WHERE host = 'ftp.example.com'"
+        ).fetchone()
+        self.assertEqual(ftp["resolved"], 1)
+        self.assertEqual(
+            conn.execute(
+                "SELECT COUNT(*) FROM recon_http_services WHERE asset_id = ?",
+                (ftp["id"],),
+            ).fetchone()[0],
+            0,
+        )
+        www = conn.execute(
+            "SELECT id, resolved FROM recon_assets WHERE host = 'www.example.com'"
+        ).fetchone()
+        self.assertEqual(www["resolved"], 1)
+        self.assertEqual(
+            conn.execute(
+                "SELECT COUNT(*) FROM recon_http_services WHERE asset_id = ?",
+                (www["id"],),
+            ).fetchone()[0],
+            0,
         )
         for host in EXCLUDED_HOSTS:
             self.assertNotIn(host, stored_hosts)
@@ -358,19 +460,25 @@ class PersistenceRoundTripTests(unittest.TestCase):
         self.assertEqual(loaded.to_dict(), expected.to_dict())
         self.assertEqual(
             [asset.host for asset in loaded.assets],
-            ["api.example.com", "cdn.example.com", "web.example.com"],
+            [
+                "api.example.com",
+                "cdn.example.com",
+                "ftp.example.com",
+                "web.example.com",
+                "www.example.com",
+            ],
         )
-        # Run-level stats remain the full-run aggregates for excluded assets.
+        # Run-level stats remain the full-run aggregates for unresolved hosts.
         run = self.store.get_run(run_id)
         self.assertEqual(run["subdomains"], 7)
         self.assertEqual(run["errors"], inventory.errors)
         self.assertEqual(run["providers"], ["subfinder"])
-        self.assertEqual(loaded.summary()["subdomains"], 3)
+        self.assertEqual(loaded.summary()["subdomains"], 5)
 
-    def test_run_with_no_reportable_assets_keeps_stats_and_errors_only(self) -> None:
+    def test_run_with_only_unresolved_hosts_keeps_stats_and_errors_only(self) -> None:
         inventory = sample_inventory()
         inventory.assets = [
-            asset for asset in inventory.assets if asset.host not in STORED_HOSTS
+            asset for asset in inventory.assets if asset.host in EXCLUDED_HOSTS
         ]
         run_id = self.store.save_inventory(inventory)
 
@@ -383,9 +491,11 @@ class PersistenceRoundTripTests(unittest.TestCase):
         conn.close()
 
         run = self.store.get_run(run_id)
-        self.assertEqual(run["subdomains"], 4)
+        self.assertEqual(run["subdomains"], 2)
+        self.assertEqual(run["resolved"], 0)
+        self.assertEqual(run["unresolved"], 2)
         self.assertEqual(run["errors"], inventory.errors)
-        self.assertEqual(run["services"], 2)
+        self.assertEqual(run["services"], 1)
 
         loaded = self.store.load_inventory(run_id)
         self.assertEqual(loaded.assets, [])
@@ -430,7 +540,7 @@ class PersistenceRoundTripTests(unittest.TestCase):
             self.assertEqual(count, 0, msg=table)
         conn.close()
 
-    def test_unsupported_service_scheme_on_stored_asset_rolls_back(self) -> None:
+    def test_non_http_service_is_not_persisted_for_stored_asset(self) -> None:
         inventory = sample_inventory()
         api = inventory.get_asset("api.example.com")
         api.services.append(
@@ -442,19 +552,30 @@ class PersistenceRoundTripTests(unittest.TestCase):
                 status_code=220,
             )
         )
-        with self.assertRaises(ValueError):
-            self.store.save_inventory(inventory)
+        run_id = self.store.save_inventory(inventory)
 
         conn = sqlite3.connect(self.db_path)
-        for table in [
-            "recon_runs",
-            "recon_run_errors",
-            "recon_assets",
-            "recon_asset_ips",
-            "recon_http_services",
-        ]:
-            count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            self.assertEqual(count, 0, msg=table)
+        api_id = conn.execute(
+            "SELECT id FROM recon_assets WHERE run_id = ? AND host = 'api.example.com'",
+            (run_id,),
+        ).fetchone()[0]
+        stored_urls = [
+            row[0]
+            for row in conn.execute(
+                "SELECT url FROM recon_http_services WHERE asset_id = ? ORDER BY url",
+                (api_id,),
+            )
+        ]
+        self.assertEqual(
+            stored_urls,
+            ["http://api.example.com", "https://api.example.com"],
+        )
+        self.assertEqual(
+            conn.execute(
+                "SELECT COUNT(*) FROM recon_http_services WHERE scheme NOT IN ('http','https')"
+            ).fetchone()[0],
+            0,
+        )
         conn.close()
 
 
@@ -479,17 +600,27 @@ class FrontendViewTests(unittest.TestCase):
         service_hosts = {row["host"] for row in self.store.frontend_services()}
         ip_hosts = {row["host"] for row in self.store.frontend_ips()}
         self.assertEqual(view_hosts, STORED_HOSTS)
-        self.assertEqual(service_hosts, STORED_HOSTS)
+        # Only web-serving hosts appear in the services view.
+        self.assertEqual(
+            service_hosts,
+            {"api.example.com", "cdn.example.com", "web.example.com"},
+        )
         self.assertEqual(ip_hosts, STORED_HOSTS)
 
-    def test_frontend_views_expose_stored_eligible_assets(self) -> None:
+    def test_frontend_views_expose_stored_assets_including_dns_only(self) -> None:
         assets = self.store.frontend_assets()
         self.assertEqual(
             [row["host"] for row in assets],
-            ["api.example.com", "cdn.example.com", "web.example.com"],
+            [
+                "api.example.com",
+                "cdn.example.com",
+                "ftp.example.com",
+                "web.example.com",
+                "www.example.com",
+            ],
         )
 
-        api, cdn, web = assets
+        api, cdn, ftp, web, www = assets
         self.assertEqual(api["run_id"], self.run_id)
         self.assertEqual(api["domain"], "example.com")
         self.assertEqual(api["sources"], ["other", "subfinder"])
@@ -509,6 +640,16 @@ class FrontendViewTests(unittest.TestCase):
 
         self.assertEqual(web["ip_addresses"], "7.7.7.7")
         self.assertEqual(web["https_services"], 1)
+
+        # DNS-only / non-HTTP assets are visible with their IPs and 0 services.
+        self.assertEqual(ftp["ip_count"], 1)
+        self.assertEqual(ftp["ip_addresses"], "6.6.6.6")
+        self.assertEqual(ftp["http_services"], 0)
+        self.assertEqual(ftp["https_services"], 0)
+        self.assertEqual(ftp["services"], 0)
+        self.assertEqual(www["ip_count"], 1)
+        self.assertEqual(www["ip_addresses"], "8.8.4.4")
+        self.assertEqual(www["services"], 0)
 
         services = self.store.frontend_services()
         self.assertEqual(
@@ -533,12 +674,14 @@ class FrontendViewTests(unittest.TestCase):
                 ("api.example.com", "5.6.7.8", "A"),
                 ("api.example.com", "2001:db8::1", "AAAA"),
                 ("cdn.example.com", "9.9.9.9", "A"),
+                ("ftp.example.com", "6.6.6.6", "A"),
                 ("web.example.com", "7.7.7.7", "A"),
+                ("www.example.com", "8.8.4.4", "A"),
             ],
         )
 
         # Run filter is respected.
-        self.assertEqual(len(self.store.frontend_assets(self.run_id)), 3)
+        self.assertEqual(len(self.store.frontend_assets(self.run_id)), 5)
         self.assertEqual(self.store.frontend_assets(self.run_id + 999), [])
         self.assertEqual(self.store.frontend_services(self.run_id + 999), [])
         self.assertEqual(self.store.frontend_ips(self.run_id + 999), [])
@@ -613,7 +756,7 @@ class PipelinePersistenceTests(unittest.TestCase):
         self.assertEqual(run["errors"], {})
 
         loaded = self.store.load_inventory(1)
-        # api has an IP + service -> stored; dead has neither -> excluded.
+        # api resolved -> stored; dead unresolved -> excluded.
         self.assertEqual([a.host for a in loaded.assets], ["api.example.com"])
         api = loaded.assets[0]
         self.assertEqual(api.ips, ["1.2.3.4"])
@@ -653,7 +796,7 @@ class PipelinePersistenceTests(unittest.TestCase):
             [inventory.get_asset("api.example.com").to_dict()],
         )
 
-    def test_failed_pipeline_errors_are_persisted_with_stats_only(self) -> None:
+    def test_failed_checker_still_stores_resolved_dns_only_assets(self) -> None:
         class FailingChecker:
             def check(self, hosts):
                 raise RuntimeError("httpx unavailable")
@@ -671,10 +814,64 @@ class PipelinePersistenceTests(unittest.TestCase):
         self.assertEqual(run["resolved"], 1)
         self.assertEqual(run["services"], 0)
 
-        # Without an observed web service the asset is excluded from details.
+        # Resolved host without web services is a DNS-only asset -> stored;
+        # unresolved host remains aggregate-only.
         loaded = self.store.load_inventory(pipeline.last_run_id)
         self.assertEqual(loaded.errors, {"http": "httpx unavailable"})
-        self.assertEqual(loaded.assets, [])
+        self.assertEqual([a.host for a in loaded.assets], ["api.example.com"])
+        self.assertEqual(loaded.assets[0].services, [])
+
+    def test_pipeline_stores_resolved_dns_only_and_skips_unresolved(self) -> None:
+        class Provider(DiscoveryProvider):
+            name = "static"
+
+            def discover(self, domain: str) -> set[str]:
+                return {"api.example.com", "dns.example.com", "dead.example.com"}
+
+        class Resolver:
+            def resolve(self, hosts):
+                return {
+                    "api.example.com": DNSRecord(host="api.example.com", a=["1.2.3.4"]),
+                    "dns.example.com": DNSRecord(host="dns.example.com", a=["5.6.7.8"]),
+                    "dead.example.com": DNSRecord(host="dead.example.com"),
+                }
+
+        class Checker:
+            def check(self, hosts):
+                return {
+                    "api.example.com": [
+                        HTTPService(
+                            host="api.example.com",
+                            url="https://api.example.com",
+                            scheme="https",
+                            port=443,
+                            status_code=200,
+                        )
+                    ]
+                }
+
+        pipeline = ReconPipeline(
+            providers=[Provider()],
+            resolver=Resolver(),
+            checker=Checker(),
+            store=self.store,
+        )
+        pipeline.run("example.com")
+        run = self.store.get_run(pipeline.last_run_id)
+        self.assertEqual(run["subdomains"], 3)
+        self.assertEqual(run["resolved"], 2)
+        self.assertEqual(run["unresolved"], 1)
+        self.assertEqual(run["web_hosts"], 1)
+        self.assertEqual(run["services"], 1)
+
+        loaded = self.store.load_inventory(pipeline.last_run_id)
+        self.assertEqual(
+            [a.host for a in loaded.assets],
+            ["api.example.com", "dns.example.com"],
+        )
+        dns_only = loaded.get_asset("dns.example.com")
+        self.assertEqual(dns_only.ips, ["5.6.7.8"])
+        self.assertEqual(dns_only.services, [])
 
 
 class CliPersistenceTests(unittest.TestCase):
@@ -695,7 +892,7 @@ class CliPersistenceTests(unittest.TestCase):
                 code = main(argv)
         return code, out.getvalue(), err.getvalue()
 
-    def test_cli_persists_only_eligible_assets(self) -> None:
+    def test_cli_persists_resolved_assets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "cli.db"
             code, stdout, stderr = self._run_cli(
@@ -716,7 +913,13 @@ class CliPersistenceTests(unittest.TestCase):
             stored = store.load_inventory(runs[0]["id"])
             self.assertEqual(
                 [a.host for a in stored.assets],
-                ["api.example.com", "cdn.example.com", "web.example.com"],
+                [
+                    "api.example.com",
+                    "cdn.example.com",
+                    "ftp.example.com",
+                    "web.example.com",
+                    "www.example.com",
+                ],
             )
 
     def test_cli_json_stdout_stays_pure_json(self) -> None:

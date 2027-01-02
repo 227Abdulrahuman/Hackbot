@@ -9,7 +9,7 @@ Copy this skeleton into `<hackbot-dir>/findings-<target-name>.md` and fill it fr
 **Tester:** Claude Code (bbp-hunt pipeline)
 **Target:** `<TARGET_URL>` — <one-line description of the app>
 **Authentication:** <account used, or "None exists — public site"; note BBP program/scope>
-**Method:** account-provisioning → app-explorler (<N> endpoints / <M> HTTP requests) → vuln-tester (<K> parallel groups, all surfaces tested live)
+**Method:** account-provisioning → app-explorer (<N> endpoints / <M> HTTP requests) → vuln-tester (<K> parallel groups, all surfaces tested live)
 **Data:** `<hackbot-db-path>` (`vulnerabilities` ids <ids>, webapp_id=<N>); evidence in `<analysis-dir>` and `<hackbot-dir>`
 
 ---

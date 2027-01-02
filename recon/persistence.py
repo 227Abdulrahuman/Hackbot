@@ -2,15 +2,15 @@
 
 Every run stores aggregate statistics and error information.  Detailed records
 (asset rows, resolved IP addresses, observed HTTP/HTTPS services) are stored
-only for **reportable** assets: assets that resolved to at least one IP address
-and have at least one observed HTTP/HTTPS service.  Excluded assets are not
-stored individually; they are represented only in the run's aggregate
-statistics.
+for **reportable** assets: assets whose DNS resolved to at least one IP
+address.  This includes DNS-only assets that expose no HTTP/HTTPS service.
+Hosts whose DNS does not resolve are not stored individually; they are
+represented only in the run's aggregate statistics.
 
 The schema lives in ``schema.sql`` at the project root.  The new tables are
 strictly additive; existing Hackbot tables are not modified.  Frontend display
-should query the ``v_recon_frontend_*`` views, which expose the stored assets
-that resolved to an IP and have an HTTP/HTTPS service.
+should query the ``v_recon_frontend_*`` views, which expose every stored
+(resolved) asset.
 """
 
 from __future__ import annotations
@@ -41,15 +41,12 @@ _HTTP_SCHEMES = ("http", "https")
 def _is_reportable(asset: Asset) -> bool:
     """Return True when ``asset`` should be stored as a detailed record.
 
-    An asset qualifies when it resolved to at least one IP address and has at
-    least one observed HTTP/HTTPS service.
+    An asset qualifies whenever its DNS resolved to at least one IP address,
+    regardless of whether an HTTP/HTTPS service was observed.  Unresolved hosts
+    are excluded from detailed storage.
     """
 
-    return bool(
-        asset.resolved
-        and asset.ips
-        and any(service.scheme in _HTTP_SCHEMES for service in asset.services)
-    )
+    return bool(asset.resolved and asset.ips)
 
 
 def default_db_path() -> Path:
@@ -128,10 +125,10 @@ class ReconStore:
         """Persist ``inventory`` as a new recon run and return its run id.
 
         Run-level aggregate statistics and errors are always stored.  Detailed
-        asset rows (host, DNS/IPs, HTTP/HTTPS services) are written only for
-        reportable assets: assets that resolved to at least one IP address and
-        have at least one observed HTTP/HTTPS service.  Excluded assets are not
-        stored individually.  The run is written atomically.
+        asset rows (host, DNS/IPs, HTTP/HTTPS services) are written for every
+        reportable asset: assets whose DNS resolved to at least one IP address,
+        including DNS-only assets with no HTTP/HTTPS service.  Unresolved hosts
+        are not stored individually.  The run is written atomically.
         """
 
         summary = inventory.summary()
@@ -220,10 +217,10 @@ class ReconStore:
 
                     for service in asset.services:
                         if service.scheme not in _HTTP_SCHEMES:
-                            raise ValueError(
-                                f"Unsupported HTTP service scheme "
-                                f"{service.scheme!r} for {service.url!r}"
-                            )
+                            # Only HTTP/HTTPS services are persisted; a
+                            # resolved host with other service types is still
+                            # stored as an asset record without service rows.
+                            continue
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO recon_http_services (
@@ -266,9 +263,10 @@ class ReconStore:
     def load_inventory(self, run_id: int) -> Inventory:
         """Rebuild the detailed :class:`Inventory` stored for ``run_id``.
 
-        Only reportable assets are persisted in detail, so the returned
-        inventory contains those assets.  Run-level aggregate statistics and
-        errors can be read with :meth:`get_run`.
+        Detailed records are persisted for every resolved asset (including
+        DNS-only hosts), so the returned inventory contains those assets.
+        Run-level aggregate statistics and errors can be read with
+        :meth:`get_run`.
         """
 
         conn = self.connect()

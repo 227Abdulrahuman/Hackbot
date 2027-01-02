@@ -6,3 +6,7 @@ __pycache__/
 *.db-*
 .env
 .env.*
+
+# Private assessment artifacts
+evidence-corporatetools/
+findings-corporatetools.com.md
